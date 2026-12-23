@@ -74,6 +74,35 @@ jobs:
         working-directory: src/apps/pos
         run: dart run flutter_launcher_icons -f flutter_launcher_icons-android.yaml
 
+      # Clé de publication stable. Sans elle, Gradle signait l'APK avec une clé
+      # de debug régénérée à chaque build : Android refusait alors toute mise à
+      # jour par-dessus la version installée, et la désinstallation imposée
+      # effaçait les ventes pas encore envoyées. Une version publiée sans la
+      # clé est donc refusée plutôt que construite en debug.
+      - name: Clé de signature Android
+        if: ${{ inputs.build_type == 'release' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SU_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SU_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SU_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.SU_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Clé de signature absente. Ajoutez SU_KEYSTORE_BASE64, SU_KEYSTORE_PASSWORD, SU_KEY_ALIAS et SU_KEY_PASSWORD aux secrets du dépôt : un APK signé en debug ne peut pas être mis à jour."
+            exit 1
+          fi
+          KEYSTORE_PATH="$RUNNER_TEMP/su-release.jks"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+          {
+            echo "SU_KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "SU_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "SU_KEY_ALIAS=$KEY_ALIAS"
+            echo "SU_KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+          # Empreinte publique du certificat, utile pour vérifier l'origine
+          # de l'APK et restreindre la clé Firebase.
+          keytool -list -v -keystore "$KEYSTORE_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" | grep -E "SHA256:" || true
+
       - name: Build APK
         working-directory: src/apps/pos
         run: |
@@ -97,6 +126,17 @@ jobs:
           DEST="$GITHUB_WORKSPACE/${NAME}"
           mv "$SRC" "$DEST"
           ls -lh "$DEST"
+          # Contrôle : une version publiée ne doit jamais être signée en debug.
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            # apksigner lit aussi la signature v2 (keytool ne voit que la v1).
+            APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
+            SIGNER=$("$APKSIGNER" verify --print-certs "$DEST" | grep -m1 "certificate DN" || true)
+            echo "Signataire : $SIGNER"
+            if [ -z "$SIGNER" ] || echo "$SIGNER" | grep -q "CN=Android Debug"; then
+              echo "::error::L'APK n'est pas signé avec la clé de publication."
+              exit 1
+            fi
+          fi
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
           echo "path=$DEST" >> "$GITHUB_OUTPUT"
           echo "tag=apk-${DATE}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
